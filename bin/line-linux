@@ -29,6 +29,13 @@ WINE=${LINE_WINE:-}
 if [[ -z $WINE && -n $SAVED_PREFIX && $(realpath -m "$PREFIX") == "$SAVED_PREFIX" ]]; then
   WINE=$(config_get LINE_WINE)
 fi
+# Only the dedicated LINE prefix defaults to the private Wine build.
+BUNDLED_WINE="$ROOT/wine/bin/wine"
+default_wine=0
+if [[ -z $WINE && $(realpath -m "$PREFIX") == "$(realpath -m "$STATE/prefix")" ]]; then
+  default_wine=1
+  [[ -f $ROOT/wine/.sha256 ]] && WINE=$BUNDLED_WINE
+fi
 WINE=${WINE:-wine}
 APPS=${XDG_DATA_HOME:-$HOME/.local/share}/applications
 ICONS=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor
@@ -115,6 +122,10 @@ wineserver_run() {
 }
 
 wine_version() { command -v "$WINE" >/dev/null 2>&1 && "$WINE" --version 2>/dev/null; }
+wine_build() {
+  if [[ $WINE == "$BUNDLED_WINE" ]]; then printf 'line-linux '; fi
+  wine_version
+}
 # Records the Wine version the prefix DLLs were signed for. It lives inside
 # the prefix, so a deleted or recreated prefix never inherits it.
 marker() { printf '%s/.line-linux-signed' "$PREFIX"; }
@@ -250,7 +261,7 @@ sign_files() {
 signing_current() {
   local m; m=$(marker)
   [[ -f "$m" ]] || return 1
-  [[ "$(cat "$m")" == "$(wine_version)" ]] || return 1
+  [[ "$(cat "$m")" == "$(wine_build)" ]] || return 1
   is_signed "$PREFIX/drive_c/windows/system32/crypt32.dll" || return 1
   ! dll_renames_pending || return 1
   ! find_dlls -newer "$m" -print -quit | grep -q .
@@ -290,8 +301,8 @@ cmd_sign() {
   local m; m=$(marker)
   # A Wine upgrade rewrites the prefix DLLs the first time Wine runs. Do that
   # now, before signing, so it doesn't undo the signatures at LINE's start.
-  if [[ ! -f "$m" || "$(cat "$m")" != "$(wine_version)" ]]; then
-    log "Updating the Wine prefix for $(wine_version)"
+  if [[ ! -f "$m" || "$(cat "$m")" != "$(wine_build)" ]]; then
+    log "Updating the Wine prefix for $(wine_build)"
     WINEDLLOVERRIDES="$BOOT_OVERRIDES" "$WINE" wineboot -u >/dev/null 2>&1 || true
     wineserver_run -w || true
   fi
@@ -314,7 +325,7 @@ cmd_sign() {
     [[ -f "$PREFIX/drive_c/windows/$dll" ]] || continue
     is_signed "$PREFIX/drive_c/windows/$dll" || die "$dll is still unsigned; see $STATE/sign-errors.txt"
   done
-  wine_version >"$m"
+  wine_build >"$m"
   remember_signed
   log "Signed $count files ($failed could not be signed; LINE does not load those)"
 }
@@ -360,6 +371,7 @@ trim() { local v=$1; v=${v#"${v%%[![:space:]]*}"}; printf '%s' "${v%"${v##*[![:s
 
 requirement_missing() {
   case $1 in
+    lib:*) ! python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "${1#lib:}" 2>/dev/null ;;
     cmd:*)  ! command -v "${1#cmd:}" >/dev/null 2>&1 ;;
     py:*)   ! python3 -c "import ${1#py:}" >/dev/null 2>&1 ;;
     gir:*)  local g=${1#gir:}
@@ -470,9 +482,15 @@ pkg_available() {  # pkg_available PM PACKAGE
 }
 
 cmd_deps() {
-  local yes=() dry=0 a
+  local yes=() dry=0 a bundled=0
+  [[ $WINE == "$BUNDLED_WINE" ]] && bundled=1
   for a in "$@"; do
-    case $a in --yes|-y) yes=(-y) ;; --dry-run) dry=1 ;; *) die "deps: unknown option $a" ;; esac
+    case $a in
+      --yes|-y) yes=(-y) ;;
+      --dry-run) dry=1 ;;
+      --bundled-wine) bundled=1 ;;
+      *) die "deps: unknown option $a" ;;
+    esac
   done
   local pm col updated=0
   for pm in apt-get dnf pacman zypper; do command -v "$pm" >/dev/null && break; pm=; done
@@ -484,7 +502,19 @@ cmd_deps() {
   # installing the rest, and before pulling in hundreds of MB of 32-bit
   # libraries for a Wine that can't run LINE.
   local reason=
-  if requirement_missing cmd:wine; then
+  if (( bundled )); then
+    # The WoW64 build only needs host libraries for x86-64.
+    REQUIREMENTS+=(
+      "lib:libX11.so.6      | libx11-6       | libX11      | libx11     | libX11-6"
+      "lib:libXext.so.6     | libxext6       | libXext     | libxext    | libXext6"
+      "lib:libgnutls.so.30  | libgnutls30t64 | gnutls      | gnutls     | libgnutls30"
+      "lib:libGL.so.1       | libgl1         | libglvnd-glx | libglvnd  | libGL1"
+      "lib:libpulse.so.0    | libpulse0      | pulseaudio-libs | libpulse | libpulse0"
+    )
+  elif [[ $WINE != wine ]]; then
+    wine_version >/dev/null || die "Cannot run the configured Wine binary: $WINE"
+    wine_too_old && die "$(wine_too_old_message)"
+  elif requirement_missing cmd:wine; then
     [[ $pm == apt-get ]] && (( !dry )) && { apt_update; updated=1; }
     local cand; cand=$(wine_candidate "$pm")
     if [[ -z $cand ]]; then
@@ -518,6 +548,7 @@ cmd_deps() {
   for line in "${REQUIREMENTS[@]}"; do
     IFS='|' read -ra f <<<"$line"
     check=$(trim "${f[0]}"); pkg=$(trim "${f[col]}"); lost=$(trim "${f[5]:-}")
+    if [[ $check == cmd:wine && ( $bundled == 1 || $WINE != wine ) ]]; then continue; fi
     (( dry )) || requirement_missing "$check" || continue
     if [[ $pkg == aur:* ]]; then aur+=("${pkg#aur:}"); continue; fi
     if [[ -n $lost ]]; then
@@ -570,6 +601,7 @@ cmd_deps() {
     fi
   fi
 
+  if (( bundled )) || [[ $WINE != wine ]]; then return 0; fi
   [[ $pm == apt-get ]] && apt_wine32 "$dry" "${yes[@]}"
 
   wine_too_old && warn "$(wine_too_old_message)"
@@ -1041,7 +1073,7 @@ cmd_prefix() {
 
 cmd_doctor() {
   local ok='\033[32mok\033[0m' bad='\033[31mmissing\033[0m'
-  printf 'Wine           %s\n' "$(wine_version || echo not found)"
+  printf 'Wine           %s\n' "$(wine_build || echo not found)"
   printf 'Prefix         %s\n' "$(tilde "$PREFIX")"
   printf 'LINE           %s\n' "$(line_version || true)"
   printf 'Launcher       %b\n' "$([[ -f $LAUNCHER ]] && echo "$ok" || echo "$bad")"
@@ -1082,7 +1114,7 @@ Usage: line-linux <command>
 
 Environment: LINE_PREFIX (default: the saved prefix, else
 ~/.local/share/line-linux/prefix), LINE_WINE (default: the binary saved for
-that prefix, else wine),
+that prefix, else the bundled build for the default prefix, else wine),
 LINE_CAPTURE_SHORTCUT (default <Shift><Super>s), LINE_KEEP_SHADOWS=1 to keep
 LINE's window shadows.
 EOF
@@ -1107,6 +1139,7 @@ case ${1:-help} in
   prefix)   shift; cmd_prefix "$@" ;;
   deps)     shift; cmd_deps "$@" ;;
   uninstall) shift; cmd_uninstall "$@" ;;
+  _use-default-wine) (( default_wine )) ;;
   _sign-files) shift; sign_files "$@" ;;
   help|-h|--help) usage ;;
   *) usage; exit 2 ;;

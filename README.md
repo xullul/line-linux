@@ -4,6 +4,16 @@ Install and run the official Windows LINE desktop app (26.x) on Linux with Wine.
 
 ## Install
 
+**Wine for LINE 26.7** — To open chat photos, setup downloads and verifies
+[our patched Wine 11.23](https://github.com/xullul/line-linux/releases/tag/wine-11.23)
+(157 MiB) on x86-64 Linux with glibc 2.38 or newer. Setup updates Wine
+files inside LINE's own folder (its default prefix). **It doesn't replace
+system Wine or change which Wine other apps use.** Custom prefixes and
+saved Wine choices keep their existing Wine.
+
+Quit LINE and back up its prefix before upgrading. To use system Wine
+instead, replace `bash` below with `bash -s -- --system-wine`.
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/xullul/line-linux/main/install.sh | bash
 ```
@@ -21,6 +31,11 @@ dependencies, copies `line-linux` to `~/.local/share/line-linux/app`, installs
 LINE into `~/.local/share/line-linux/prefix`, and adds an app-grid entry. Pass
 `--yes`, `--no-deps`, or `--dry-run` to `./install.sh` (or after `bash -s --`
 when piping to Bash).
+
+The private Wine build lives in `~/.local/share/line-linux/app/wine`.
+Rerun `install.sh` to update it or use `./install.sh --system-wine` to
+switch back. On unsupported systems, setup uses system Wine. Chat photos
+may fail to open without the patch.
 
 ## Supported Linux distributions
 
@@ -82,7 +97,7 @@ For `--no-deps` or other distributions:
 
 | Purpose | Debian / Ubuntu | Fedora | Arch | openSUSE |
 |---|---|---|---|---|
-| Wine | `wine` (`wine32:i386` for distro Wine) | `wine` | `wine` | `wine` |
+| System Wine (if used) | `wine` (`wine32:i386` for distro Wine) | `wine` | `wine` | `wine` |
 | DLL signing | `osslsigncode`, `openssl` | `osslsigncode`, `openssl` | `osslsigncode` (AUR), `openssl` | `osslsigncode`, `openssl` |
 | Fonts | `fontconfig`, `fonts-symbola` | `fontconfig`, `gdouros-symbola-fonts` | `fontconfig`, `ttf-symbola` (AUR) | `fontconfig`, `gdouros-symbola-fonts` |
 | Helpers | `python3`, `python3-gi` | `python3`, `python3-gobject` | `python`, `python-gobject` | `python3`, `python3-gobject` |
@@ -114,7 +129,7 @@ line-linux uninstall           remove line-linux integration, keeping LINE data
 | Environment variable | Effect |
 |---|---|
 | `LINE_PREFIX` | Override the saved Wine prefix (default: `~/.local/share/line-linux/prefix`) |
-| `LINE_WINE` | Override the prefix's Wine binary for one run (default: `wine` on `PATH`) |
+| `LINE_WINE` | Override Wine for one run. Otherwise LINE uses the saved choice, the private build for its default prefix, or `wine` on `PATH`, in that order. |
 | `LINE_CAPTURE_SHORTCUT` | GNOME screenshot shortcut (default: `<Shift><Super>s`) |
 | `LINE_KEEP_SHADOWS=1` | Leave LINE's window shadows visible |
 | `LINE_KEEP_ZONE_FILES=1` | Keep `:Zone.Identifier` files next to downloads |
