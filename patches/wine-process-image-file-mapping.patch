@@ -1,0 +1,225 @@
+ntdll: Implement ProcessImageFileMapping for native and WoW64 callers.
+
+Keep the original image file descriptor until process exit. Check the
+supplied handle against that file in wineserver, enforcing process query
+and file execute access. Compare file identity even if the name changes.
+Cover the query in the ntdll info tests.
+
+Base: Wine 11.23 (6a4bd25bb98dd0a840bef4a5ee8e8f4e07f3a987)
+Run ./tools/make_requests in the Wine source tree after applying this
+patch, then rebuild both Wine and wineserver.
+
+diff --git a/dlls/ntdll/tests/info.c b/dlls/ntdll/tests/info.c
+index 84e54a6..7c1aa9c 100644
+--- a/dlls/ntdll/tests/info.c
++++ b/dlls/ntdll/tests/info.c
+@@ -2429,6 +2429,64 @@ static void test_query_process_image_file_name(void)
+     free(buffer);
+ }
+
++static void test_query_process_image_file_mapping(void)
++{
++    HANDLE process = GetCurrentProcess(), file, limited, input;
++    WCHAR path[MAX_PATH];
++    NTSTATUS status;
++    ULONG len;
++
++    GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) );
++    file = CreateFileW( path, FILE_EXECUTE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError() );
++    if (file == INVALID_HANDLE_VALUE) return;
++
++    /* Unlike most queries this takes a file handle as input and has no output. */
++    input = file;
++    len = 0xdeadbeef;
++    status = NtQueryInformationProcess( process, ProcessImageFileMapping, &input, sizeof(input), &len );
++    if (broken( status == STATUS_INVALID_INFO_CLASS ))
++    {
++        win_skip( "ProcessImageFileMapping is not supported\n" );
++        CloseHandle( file );
++        return;
++    }
++    ok( status == STATUS_SUCCESS, "got %#lx\n", status );
++    ok( input == file, "got handle %p, expected %p\n", input, file );
++    ok( !len, "got length %lu\n", len );
++
++    len = 0xdeadbeef;
++    status = NtQueryInformationProcess( process, ProcessImageFileMapping, &file, sizeof(file) - 1, &len );
++    ok( status == STATUS_INFO_LENGTH_MISMATCH, "got %#lx\n", status );
++    ok( len == 0xdeadbeef, "got length %#lx\n", len );
++
++    limited = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId() );
++    ok( !!limited, "OpenProcess failed, error %lu\n", GetLastError() );
++    status = NtQueryInformationProcess( limited, ProcessImageFileMapping, &file, sizeof(file), NULL );
++    ok( status == STATUS_ACCESS_DENIED, "got %#lx\n", status );
++    CloseHandle( limited );
++    CloseHandle( file );
++
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError() );
++    status = NtQueryInformationProcess( process, ProcessImageFileMapping, &file, sizeof(file), NULL );
++    ok( status == STATUS_ACCESS_DENIED, "got %#lx\n", status );
++    CloseHandle( file );
++
++    /* Another image mapped in this process is not its executable. */
++    GetModuleFileNameW( GetModuleHandleW( L"ntdll.dll" ), path, ARRAY_SIZE(path) );
++    file = CreateFileW( path, FILE_EXECUTE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++    ok( file != INVALID_HANDLE_VALUE, "CreateFile failed, error %lu\n", GetLastError() );
++    status = NtQueryInformationProcess( process, ProcessImageFileMapping, &file, sizeof(file), &len );
++    ok( status == STATUS_UNSUCCESSFUL, "got %#lx\n", status );
++    ok( len == 0xdeadbeef, "got length %#lx\n", len );
++    CloseHandle( file );
++
++    file = NULL;
++    status = NtQueryInformationProcess( process, ProcessImageFileMapping, &file, sizeof(file), NULL );
++    ok( status == STATUS_INVALID_HANDLE, "got %#lx\n", status );
++}
++
+ static void test_query_process_image_info(void)
+ {
+     IMAGE_NT_HEADERS *nt = RtlImageNtHeader( NtCurrentTeb()->Peb->ImageBaseAddress );
+@@ -4727,6 +4785,7 @@ START_TEST(info)
+     test_query_process_handlecount();
+     test_query_process_wow64();
+     test_query_process_image_file_name();
++    test_query_process_image_file_mapping();
+     test_query_process_debug_object_handle(argc, argv);
+     test_query_process_debug_flags(argc, argv);
+     test_query_process_image_info();
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 1d10948..a892ee5 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1444,6 +1444,19 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+         }
+         break;
+
++    case ProcessImageFileMapping:
++        if (size != sizeof(HANDLE)) return STATUS_INFO_LENGTH_MISMATCH;
++        if (!info) return STATUS_ACCESS_VIOLATION;
++        SERVER_START_REQ( check_process_image_file )
++        {
++            req->process = wine_server_obj_handle( handle );
++            req->file = wine_server_obj_handle( *(HANDLE *)info );
++            ret = wine_server_call( req );
++        }
++        SERVER_END_REQ;
++        if (ret) return ret;
++        break;
++
+     case ProcessImageFileName:
+         /* FIXME: Should return a device path */
+     case ProcessImageFileNameWin32:
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 16ea098..c45ac9a 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -680,6 +680,16 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
+         }
+         return STATUS_INFO_LENGTH_MISMATCH;
+
++    case ProcessImageFileMapping:
++        {
++            HANDLE file;
++
++            if (len != sizeof(LONG)) return STATUS_INFO_LENGTH_MISMATCH;
++            if (!ptr) return STATUS_ACCESS_VIOLATION;
++            file = LongToHandle( *(LONG *)ptr );
++            return NtQueryInformationProcess( handle, class, &file, sizeof(file), retlen );
++        }
++
+     case ProcessImageFileName:
+     case ProcessImageFileNameWin32:  /* UNICODE_STRING + string */
+         {
+diff --git a/server/mapping.c b/server/mapping.c
+index 4553eaa..d46450a 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -481,6 +481,8 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
+         process->image = NULL;
+         if (get_view_nt_name( view, &name ) && (process->image = memdup( name.str, name.len )))
+             process->imagelen = name.len;
++        if (process->image_fd) release_object( process->image_fd );
++        process->image_fd = view->fd ? (struct fd *)grab_object( view->fd ) : NULL;
+         process->image_info = view->image;
+         process->image_info.base = view->base;
+         list_add_head( &process->views, &view->entry );
+diff --git a/server/process.c b/server/process.c
+index ee11f89..6b6a614 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -623,6 +623,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     process->is_system       = 0;
+     process->debug_children  = 1;
+     process->is_terminating  = 0;
++    process->image_fd        = NULL;
+     process->imagelen        = 0;
+     process->image           = NULL;
+     process->job             = NULL;
+@@ -935,6 +936,8 @@ static void process_killed( struct process *process )
+     assert( !process->console );
+
+     destroy_process_classes( process );
++    if (process->image_fd) release_object( process->image_fd );
++    process->image_fd = NULL;
+     free_mapped_views( process );
+     free_process_user_handles( process );
+     remove_process_locks( process );
+@@ -1553,6 +1556,27 @@ DECL_HANDLER(get_process_image_name)
+     release_object( process );
+ }
+
++/* Check the original executable by file identity, even after a rename. */
++DECL_HANDLER(check_process_image_file)
++{
++    struct process *process;
++    struct file *file;
++    struct fd *fd;
++
++    if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_INFORMATION ))) return;
++    if ((file = get_file_obj( current->process, req->file, FILE_EXECUTE | SYNCHRONIZE )))
++    {
++        if ((fd = get_obj_fd( (struct object *)file )))
++        {
++            if (!process->image_fd || !is_same_file_fd( process->image_fd, fd ))
++                set_error( STATUS_UNSUCCESSFUL );
++            release_object( fd );
++        }
++        release_object( file );
++    }
++    release_object( process );
++}
++
+ /* retrieve information about a process memory usage */
+ DECL_HANDLER(get_process_vm_counters)
+ {
+diff --git a/server/process.h b/server/process.h
+index b6c93c5..784b745 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -91,6 +91,7 @@ struct process
+     const struct rawinput_device *rawinput_kbd;   /* rawinput keyboard device, if any */
+     struct list          rawinput_entry;  /* entry in the rawinput process list */
+     struct list          kernel_object;   /* list of kernel object pointers */
++    struct fd           *image_fd;        /* original executable file */
+     struct pe_image_info image_info;      /* main exe image info */
+ };
+
+diff --git a/server/protocol.def b/server/protocol.def
+index 21727a9..c2dff9d 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1296,6 +1296,13 @@ typedef volatile struct
+ @END
+
+
++/* Check whether a file is the executable used to create a process */
++@REQ(check_process_image_file)
++    obj_handle_t process;          /* process handle */
++    obj_handle_t file;             /* file handle */
++@END
++
++
+ /* Retrieve information about a process memory usage */
+ @REQ(get_process_vm_counters)
+     obj_handle_t handle;                        /* process handle */
